@@ -11,12 +11,14 @@ const { spawn } = require('child_process');
 
 const paths = require('./paths.cjs');
 const proc = require('./win-proc.cjs');
+const proxy = require('./proxy.cjs');
 
 const HOST = '127.0.0.1';
 
 function backendEnv(port) {
   return {
-    ...process.env,
+    // Proxy for model downloads (if configured) and telemetry opt-outs.
+    ...proxy.childEnv(),
     // Relocate everything the backend writes (app/config.py reads these).
     CHATQNA_MODEL_CACHE_DIR: paths.modelCacheDir(),
     CHATQNA_DOCUMENTS_DIR: paths.documentsDir(),

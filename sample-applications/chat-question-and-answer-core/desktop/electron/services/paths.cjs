@@ -82,6 +82,7 @@ const paths = {
   stateDir: () => under('state'),
   requirementsStamp: () => under('state', 'requirements.sha256'),
   venvStamp: () => under('state', 'venv.json'),
+  proxyConfigFile: () => under('proxy.json'),
   logDir: () => under('logs'),
   backendLog: () => under('logs', 'backend.log'),
   setupLog: () => under('logs', 'setup.log'),

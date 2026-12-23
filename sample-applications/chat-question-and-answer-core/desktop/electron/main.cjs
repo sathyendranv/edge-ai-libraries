@@ -16,6 +16,7 @@ const { app, BrowserWindow, Menu, dialog, ipcMain, shell } = require('electron')
 
 const paths = require('./services/paths.cjs');
 const proc = require('./services/win-proc.cjs');
+const proxy = require('./services/proxy.cjs');
 const { runSetup, SetupError } = require('./services/setup.cjs');
 const { Backend, HOST } = require('./services/backend.cjs');
 const { startServer } = require('./server.cjs');
@@ -55,6 +56,81 @@ function emit(status) {
   send(status);
 }
 
+// ---------------------------------------------------------------------------
+// Network settings dialog (network.html), modal over the main window.
+// Resolves with 'saved' | 'skipped' | 'cancelled'.
+// ---------------------------------------------------------------------------
+let networkDialog = null;
+
+function showNetworkDialog({ settingsMode }) {
+  if (networkDialog) {
+    networkDialog.focus();
+    return Promise.resolve('cancelled');
+  }
+  return new Promise((resolve) => {
+    networkDialog = new BrowserWindow({
+      parent: win || undefined,
+      modal: !!win,
+      width: 560,
+      height: 560,
+      resizable: false,
+      minimizable: false,
+      maximizable: false,
+      title: 'Network settings',
+      autoHideMenuBar: true,
+      backgroundColor: '#f4f4f4',
+      webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+    });
+    let outcome = 'cancelled';
+    const finish = (result) => { outcome = result; networkDialog?.close(); };
+    const onSave = (_event, setting) => { const saved = proxy.save(setting); appendSetupLog(`[network] proxy saved: ${proxy.describe(saved)}; no_proxy=${saved.noProxy}`); finish('saved'); };
+    const onSkip = () => { proxy.save({}); appendSetupLog('[network] continuing without proxy'); finish('skipped'); };
+    const onCancel = () => finish('cancelled');
+    ipcMain.on('network:save', onSave);
+    ipcMain.on('network:skip', onSkip);
+    ipcMain.on('network:cancel', onCancel);
+    networkDialog.on('closed', () => {
+      ipcMain.removeListener('network:save', onSave);
+      ipcMain.removeListener('network:skip', onSkip);
+      ipcMain.removeListener('network:cancel', onCancel);
+      networkDialog = null;
+      resolve(outcome);
+    });
+    networkDialog.webContents.once('did-finish-load', async () => {
+      const detected = await proxy.detectSystemProxy().catch(() => null);
+      networkDialog?.webContents.send('network:init', { settingsMode, current: proxy.current(), detected });
+    });
+    networkDialog.loadFile(path.join(__dirname, 'network.html'));
+  });
+}
+
+ipcMain.handle('network:test', (_event, setting) => proxy.probe(proxy.normalise(setting || {})));
+
+/**
+ * Make sure pip and the model hub are reachable before setup needs them.
+ * Asks for a proxy once when they are not; a saved decision is not asked again.
+ */
+async function ensureConnectivity() {
+  const setting = proxy.current();
+  const viaProxy = proxy.hasProxy(setting);
+  emit({ phase: 'network', message: viaProxy ? `Checking network through proxy (${proxy.describe(setting)})…` : 'Checking network…' });
+  const result = await proxy.probe(setting);
+  if (result.ok) {
+    emit({ phase: 'network', message: viaProxy ? `Network OK via proxy (${setting.source})` : 'Network OK (direct)' });
+    return;
+  }
+  const detail = result.results.map((r) => `${r.url}: ${r.status ? `HTTP ${r.status}` : (r.error || 'unreachable')}`).join('; ');
+  appendSetupLog(`[network] probe failed: ${detail}`);
+  if (setting.decided && setting.source === 'saved') {
+    emit({ phase: 'network', message: 'Network unreachable; continuing with the saved setting', hint: 'Downloads will fail if they are needed. Change the proxy under Help → Network settings.' });
+    return;
+  }
+  emit({ phase: 'network', message: 'Network unreachable; waiting for proxy settings…' });
+  const outcome = await showNetworkDialog({ settingsMode: false });
+  const after = proxy.current();
+  emit({ phase: 'network', message: outcome === 'saved' && proxy.hasProxy(after) ? `Using proxy ${proxy.describe(after)}` : 'Continuing without proxy', hint: '' });
+}
+
 async function bootstrap() {
   if (bootstrapping) return;
   bootstrapping = true;
@@ -71,6 +147,7 @@ async function bootstrap() {
       );
     }
 
+    await ensureConnectivity();
     const { python } = await runSetup(emit);
 
     const port = await proc.freePort();
@@ -113,6 +190,20 @@ function buildMenu() {
     {
       label: 'Help',
       submenu: [
+        {
+          label: 'Network settings…',
+          click: async () => {
+            const outcome = await showNetworkDialog({ settingsMode: true });
+            if (outcome === 'saved') {
+              dialog.showMessageBox(win, {
+                type: 'info',
+                title: 'Network settings',
+                message: 'Saved. The new proxy applies to downloads started from now on; restart the app if a download is in progress.',
+              });
+            }
+          },
+        },
+        { type: 'separator' },
         { label: 'Open data folder', click: () => shell.openPath(paths.userDataDir()) },
         { label: 'Open log folder', click: () => shell.openPath(paths.logDir()) },
         { label: 'Open model configuration', click: () => shell.openPath(paths.defaultModelConfig()) },

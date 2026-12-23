@@ -57,6 +57,7 @@
       <div id="hint"></div>
     </div>
     <ol id="phases">
+      <li data-phase="network">Network</li>
       <li data-phase="python">Python</li>
       <li data-phase="venv">Environment</li>
       <li data-phase="deps">Dependencies</li>
@@ -78,7 +79,7 @@
   <footer>Data folder: <span id="data-dir"></span></footer>
 
   <script>
-    const ORDER = ['python', 'venv', 'deps', 'config', 'backend'];
+    const ORDER = ['network', 'python', 'venv', 'deps', 'config', 'backend'];
     const MAX_LINES = 400;
     const $ = (id) => document.getElementById(id);
     const logEl = $('log');

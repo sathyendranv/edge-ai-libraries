@@ -16,4 +16,12 @@ contextBridge.exposeInMainWorld('chatqnaDesktop', {
   openLogs: () => ipcRenderer.send('open-logs'),
   openDataFolder: () => ipcRenderer.send('open-data-folder'),
   quit: () => ipcRenderer.send('quit'),
+  // network.html
+  network: {
+    onInit: (callback) => ipcRenderer.on('network:init', (_event, data) => callback(data)),
+    test: (setting) => ipcRenderer.invoke('network:test', setting),
+    save: (setting) => ipcRenderer.send('network:save', setting),
+    skip: () => ipcRenderer.send('network:skip'),
+    cancel: () => ipcRenderer.send('network:cancel'),
+  },
 });

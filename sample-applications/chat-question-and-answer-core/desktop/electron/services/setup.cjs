@@ -20,14 +20,25 @@ const path = require('path');
 
 const paths = require('./paths.cjs');
 const proc = require('./win-proc.cjs');
+const proxy = require('./proxy.cjs');
 
 // pyproject.toml: requires-python = ">=3.11,<3.13"
 const SUPPORTED_MINORS = [12, 11];
 const PREFERRED = [3, 12];
 const PYTHON_WINGET_ID = `Python.Python.${PREFERRED.join('.')}`;
 const TORCH_CPU_INDEX = 'https://download.pytorch.org/whl/cpu';
-// Modules whose import proves the environment is complete enough to start.
+// Distributions whose installed metadata proves the environment is complete.
+// Checked with importlib.metadata, which reads dist-info only and takes well
+// under a second even on a cold disk cache.
+const KEY_DISTRIBUTIONS = [
+  'uvicorn', 'fastapi', 'openvino', 'openvino-genai', 'optimum-intel', 'langchain-huggingface', 'faiss-cpu', 'torch',
+];
+const METADATA_PROBE = `import importlib.metadata as m; [m.version(d) for d in ${JSON.stringify(KEY_DISTRIBUTIONS)}]`;
+// Full import, run once after an install to prove the wheels actually load.
+// Importing torch and OpenVINO cold can take minutes when on-access antivirus
+// scanning inspects the freshly written DLLs, hence the generous timeout.
 const IMPORT_PROBE = 'import uvicorn, fastapi, openvino, openvino_genai, optimum.intel, langchain_huggingface, faiss';
+const IMPORT_PROBE_TIMEOUT_MS = 10 * 60 * 1000;
 
 class SetupError extends Error {
   constructor(message, hint) {
@@ -105,7 +116,7 @@ async function installPythonWithWinget(emit) {
       'install', '-e', '--id', PYTHON_WINGET_ID, '--source', 'winget', '--scope', 'user',
       '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity',
     ],
-    { onLine: (line) => emit({ phase: 'python', line }) },
+    { env: proxy.childEnv(), onLine: (line) => emit({ phase: 'python', line }) },
   );
   if (code !== 0) {
     throw new SetupError(
@@ -147,16 +158,27 @@ async function ensureVenv(emit, interpreter) {
 
 function pipEnv() {
   return {
-    ...process.env,
+    ...proxy.childEnv(),
     PIP_CACHE_DIR: paths.pipCacheDir(),
     PIP_DISABLE_PIP_VERSION_CHECK: '1',
     PYTHONUTF8: '1',
   };
 }
 
+const lastLine = (text, fallback) => text.split(/\r?\n/).filter(Boolean).pop() || fallback;
+
+/** Cheap check: are the key distributions installed? Resolves to null or a failure reason. */
+async function metadataProbe(python) {
+  const result = await proc.run(python, ['-c', METADATA_PROBE], { timeout: 60000, env: pipEnv() });
+  return result.ok ? null : lastLine(result.stderr, 'metadata check failed');
+}
+
+/** Full import check, used once after an install. Resolves to null or a failure reason. */
 async function importProbe(python) {
-  const result = await proc.run(python, ['-c', IMPORT_PROBE], { timeout: 120000, env: pipEnv() });
-  return result.ok ? null : (result.stderr.split(/\r?\n/).filter(Boolean).pop() || 'import failed');
+  const result = await proc.run(python, ['-c', IMPORT_PROBE], { timeout: IMPORT_PROBE_TIMEOUT_MS, env: pipEnv() });
+  if (result.ok) return null;
+  if (result.code === null && result.signal) return `import did not finish within ${IMPORT_PROBE_TIMEOUT_MS / 60000} minutes`;
+  return lastLine(result.stderr, 'import failed');
 }
 
 async function ensureDependencies(emit) {
@@ -172,7 +194,8 @@ async function ensureDependencies(emit) {
   const stamp = paths.requirementsStamp();
 
   if (readText(stamp) === wanted) {
-    const failure = await importProbe(python);
+    emit({ phase: 'deps', message: 'Checking Python dependencies…' });
+    const failure = await metadataProbe(python);
     if (!failure) {
       emit({ phase: 'deps', message: 'Python dependencies are up to date' });
       return;
@@ -195,9 +218,15 @@ async function ensureDependencies(emit) {
       'Check the network connection and proxy settings (HTTP_PROXY/HTTPS_PROXY), then choose Retry.',
     );
   }
+  emit({
+    phase: 'deps',
+    message: 'Verifying the installed packages load…',
+    hint: 'Loading PyTorch and OpenVINO for the first time can take a few minutes while Windows scans the new files.',
+  });
   const failure = await importProbe(python);
   if (failure) throw new SetupError(`Dependencies installed but the environment does not import cleanly: ${failure}`);
   fs.writeFileSync(stamp, wanted);
+  emit({ phase: 'deps', message: 'Python dependencies installed', hint: '' });
 }
 
 // --- Configuration ----------------------------------------------------------
